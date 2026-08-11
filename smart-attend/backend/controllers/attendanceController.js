@@ -1,20 +1,69 @@
-import jwt from 'jsonwebtoken';
+import crypto from 'crypto';
 import AttendanceSession from '../models/AttendanceSession.js';
 import Attendance from '../models/Attendance.js';
 import Student from '../models/Student.js';
 import Subject from '../models/Subject.js';
+import { createQrToken, verifyQrToken } from '../services/qrService.js';
+import { validateLocationEvidence } from '../services/geofenceService.js';
+import { verifyStudentFace } from '../services/faceService.js';
+import { verifyLivenessEvidence } from '../services/livenessService.js';
+import { isValidLatitude, isValidLongitude } from '../utils/haversine.js';
+
+const hashIp = (ip = '') =>
+  crypto.createHash('sha256').update(`${ip}:${process.env.JWT_SECRET || 'smartattend'}`).digest('hex');
+
+const rejectAttendance = async (req, session, status, code, message, details = {}) => {
+  if (session) {
+    session.rejectedAttempts = (session.rejectedAttempts || 0) + 1;
+    await session.save();
+  }
+  const io = req.app.get('socketio');
+  if (io && session?._id) {
+    io.to(session._id.toString()).emit('attendance:rejected', { code, message, details });
+  }
+  return req.res.status(status).json({ success: false, code, message, details });
+};
 
 // Create a new attendance session (Teacher starts session)
 export const createSession = async (req, res) => {
-  const { subjectId, class: className, section, duration, mode } = req.body;
+  const {
+    subjectId,
+    class: className,
+    section,
+    duration,
+    mode,
+    teacherLatitude,
+    teacherLongitude,
+    teacherAccuracy,
+    allowedRadiusMeters,
+    qrRotationSeconds
+  } = req.body;
 
   if (!subjectId || !className || !section || !duration) {
     return res.status(400).json({ message: 'Missing required session parameters' });
   }
 
+  const parsedTeacherLatitude = Number(teacherLatitude);
+  const parsedTeacherLongitude = Number(teacherLongitude);
+  const parsedTeacherAccuracy = Number(teacherAccuracy);
+  if (
+    !isValidLatitude(parsedTeacherLatitude) ||
+    !isValidLongitude(parsedTeacherLongitude) ||
+    !Number.isFinite(parsedTeacherAccuracy) ||
+    parsedTeacherAccuracy <= 0
+  ) {
+    return res.status(400).json({
+      success: false,
+      code: 'TEACHER_LOCATION_REQUIRED',
+      message: 'Teacher location is required before starting a geofenced attendance session.'
+    });
+  }
+
   try {
     const startTime = new Date();
     const expiryTime = new Date(startTime.getTime() + parseInt(duration) * 60 * 1000);
+    const rotationSeconds = Math.min(60, Math.max(15, Number(qrRotationSeconds || 30)));
+    const radius = Math.min(200, Math.max(10, Number(allowedRadiusMeters || 50)));
 
     // Create a draft session to get an ID
     const session = new AttendanceSession({
@@ -26,19 +75,32 @@ export const createSession = async (req, res) => {
       expiryTime,
       status: 'active',
       mode: mode || 'QR',
-      qrToken: 'PENDING'
+      qrToken: `PENDING-${crypto.randomBytes(12).toString('hex')}`,
+      qrRotationSeconds: rotationSeconds,
+      allowedRadiusMeters: radius,
+      location: {
+        latitude: parsedTeacherLatitude,
+        longitude: parsedTeacherLongitude,
+        accuracy: parsedTeacherAccuracy
+      },
+      requiresQR: true,
+      requiresFace: mode === 'FACE + QR',
+      requiresGeofence: true,
+      requiresLiveness: mode === 'FACE + QR'
     });
 
     await session.save();
 
-    // Generate secure QR token containing session info signed by server
-    const token = jwt.sign(
-      { sessionId: session._id, expiryTime },
-      process.env.JWT_SECRET || 'smartattend_super_secret_jwt_token_key_12345',
-      { expiresIn: `${duration}m` }
-    );
+    const token = createQrToken({
+      sessionId: session._id,
+      subjectId,
+      teacherId: req.user.referenceId,
+      ttlSeconds: rotationSeconds
+    });
 
     session.qrToken = token;
+    session.lastQrIssuedAt = new Date();
+    session.lastQrExpiresAt = new Date(Date.now() + rotationSeconds * 1000);
     await session.save();
 
     const populatedSession = await AttendanceSession.findById(session._id)
@@ -52,88 +114,160 @@ export const createSession = async (req, res) => {
   }
 };
 
+export const getSessionQrToken = async (req, res) => {
+  try {
+    const session = await AttendanceSession.findById(req.params.id);
+    if (!session) {
+      return res.status(404).json({ success: false, code: 'SESSION_NOT_FOUND', message: 'Session not found' });
+    }
+    if (session.status !== 'active' || new Date() > session.expiryTime) {
+      session.status = session.status === 'active' ? 'expired' : session.status;
+      await session.save();
+      return res.status(403).json({ success: false, code: 'SESSION_CLOSED', message: 'Attendance session is not active' });
+    }
+    if (req.user.role === 'teacher' && session.teacher.toString() !== req.user.referenceId.toString()) {
+      return res.status(403).json({ success: false, code: 'FORBIDDEN', message: 'You can only rotate QR codes for your own session' });
+    }
+
+    const now = Date.now();
+    if (!session.lastQrExpiresAt || now >= session.lastQrExpiresAt.getTime() - 1000) {
+      session.qrToken = createQrToken({
+        sessionId: session._id,
+        subjectId: session.subject,
+        teacherId: session.teacher,
+        ttlSeconds: session.qrRotationSeconds
+      });
+      session.lastQrIssuedAt = new Date(now);
+      session.lastQrExpiresAt = new Date(now + session.qrRotationSeconds * 1000);
+      await session.save();
+    }
+
+    res.json({
+      success: true,
+      qrToken: session.qrToken,
+      issuedAt: session.lastQrIssuedAt,
+      expiresAt: session.lastQrExpiresAt,
+      rotationSeconds: session.qrRotationSeconds
+    });
+  } catch (error) {
+    console.error('getSessionQrToken Error:', error);
+    res.status(500).json({ success: false, code: 'SERVER_ERROR', message: 'Server error rotating QR token' });
+  }
+};
+
 // Mark attendance via QR scanning (Student marks attendance)
 export const markAttendance = async (req, res) => {
-  const { qrToken } = req.body;
+  req.res = res;
+  const {
+    qrToken,
+    latitude,
+    longitude,
+    locationAccuracy,
+    locationTimestamp,
+    image,
+    livenessPayload
+  } = req.body;
 
   if (!qrToken) {
-    return res.status(400).json({ message: 'QR token is required' });
+    return res.status(400).json({ success: false, code: 'QR_REQUIRED', message: 'QR token is required' });
   }
 
   try {
-    // 1. Verify and decode JWT token
-    let decoded;
-    try {
-      decoded = jwt.verify(qrToken, process.env.JWT_SECRET || 'smartattend_super_secret_jwt_token_key_12345');
-    } catch (err) {
-      return res.status(400).json({ message: 'Invalid or expired QR code' });
+    const qrResult = verifyQrToken(qrToken);
+    if (!qrResult.ok) {
+      return res.status(qrResult.code === 'QR_EXPIRED' ? 403 : 400).json({
+        success: false,
+        code: qrResult.code,
+        message: qrResult.message
+      });
     }
 
-    const { sessionId } = decoded;
+    const { sessionId } = qrResult.payload;
 
     // 2. Fetch session from database
     const session = await AttendanceSession.findById(sessionId).populate('subject');
     if (!session) {
-      return res.status(404).json({ message: 'Attendance session not found' });
+      return res.status(404).json({ success: false, code: 'SESSION_NOT_FOUND', message: 'Attendance session not found' });
+    }
+
+    if (
+      qrResult.payload.subjectId !== session.subject._id.toString() ||
+      qrResult.payload.teacherId !== session.teacher.toString()
+    ) {
+      return rejectAttendance(req, session, 403, 'INVALID_QR', 'QR does not match this attendance session.');
     }
 
     // 3. Check session expiry & status
     if (session.status !== 'active') {
-      return res.status(400).json({ message: `Attendance session is ${session.status}` });
+      return rejectAttendance(req, session, 403, 'SESSION_CLOSED', `Attendance session is ${session.status}`);
     }
 
     const now = new Date();
     if (now > session.expiryTime) {
       session.status = 'expired';
       await session.save();
-      return res.status(400).json({ message: 'QR expired' });
+      return res.status(403).json({ success: false, code: 'SESSION_CLOSED', message: 'Attendance session has expired' });
     }
 
     // 4. Validate Student
     const student = await Student.findById(req.user.referenceId);
     if (!student) {
-      return res.status(401).json({ message: 'Unauthorized student profile' });
+      return res.status(401).json({ success: false, code: 'UNAUTHENTICATED', message: 'Unauthorized student profile' });
     }
 
     // Verify student belongs to the session class and section
     if (student.course.toLowerCase() !== session.class.toLowerCase() || student.section.toUpperCase() !== session.section.toUpperCase()) {
-      return res.status(400).json({ message: 'You are not enrolled in this class' });
+      return rejectAttendance(req, session, 403, 'NOT_ENROLLED', 'You are not enrolled in this class');
+    }
+
+    const geofenceResult = validateLocationEvidence({
+      session,
+      latitude,
+      longitude,
+      accuracy: locationAccuracy,
+      timestamp: locationTimestamp
+    });
+    if (!geofenceResult.ok) {
+      return rejectAttendance(
+        req,
+        session,
+        geofenceResult.status,
+        geofenceResult.code,
+        geofenceResult.message,
+        geofenceResult.details
+      );
     }
 
     // 5. Secure Mode verification (Face + QR check)
+    let faceResult = { ok: false, score: 0, modelVersion: undefined };
+    let livenessResult = { ok: false, challenge: undefined };
     if (session.mode === 'FACE + QR') {
-      const { image } = req.body;
-      if (!image) {
-        return res.status(400).json({ message: 'Secure mode requires a face verification photo.' });
+      if (!student.faceRegistered) {
+        return rejectAttendance(req, session, 403, 'FACE_NOT_ENROLLED', 'Face enrollment is required before secure attendance.');
       }
 
       try {
-        const recogRes = await fetch('http://127.0.0.1:8000/face/recognize', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ image })
-        });
-        
-        const recogData = await recogRes.json();
-        
-        if (!recogRes.ok || !recogData.success || !recogData.recognized) {
-          return res.status(400).json({ message: recogData.message || 'Face verification failed.' });
+        livenessResult = verifyLivenessEvidence(livenessPayload);
+        if (!livenessResult.ok) {
+          return rejectAttendance(req, session, livenessResult.status, livenessResult.code, livenessResult.message);
         }
-
-        const recognizedId = recogData.studentId;
-        if (recognizedId !== student.studentId) {
-          return res.status(400).json({ message: `Face verification identity mismatch. Expected ${student.studentId}, matched ${recognizedId}.` });
+        faceResult = await verifyStudentFace({
+          image,
+          expectedStudentId: student.studentId
+        });
+        if (!faceResult.ok) {
+          return rejectAttendance(req, session, faceResult.status, faceResult.code, faceResult.message);
         }
       } catch (err) {
         console.error('Secure mode face recognition failed:', err);
-        return res.status(500).json({ message: 'Liveness face verification service offline.' });
+        return res.status(500).json({ success: false, code: 'FACE_SERVICE_UNAVAILABLE', message: 'Liveness face verification service offline.' });
       }
     }
 
     // 6. Prevent duplicate attendance
     const alreadyMarked = await Attendance.findOne({ student: student._id, session: session._id });
     if (alreadyMarked) {
-      return res.status(400).json({ message: 'Attendance already marked' });
+      return res.status(409).json({ success: false, code: 'ALREADY_MARKED', message: 'Attendance already marked' });
     }
 
     // 7. Create attendance record
@@ -146,7 +280,34 @@ export const markAttendance = async (req, res) => {
       time: timeFormatted,
       status: 'present',
       markedBy: req.user._id,
-      method: session.mode === 'FACE + QR' ? 'FACE' : 'QR'
+      method: session.mode === 'FACE + QR' ? 'FACE' : 'QR',
+      confidenceScore: faceResult.score,
+      verification: {
+        qr: {
+          verified: true,
+          tokenIssuedAt: new Date(qrResult.payload.issuedAt),
+          tokenExpiresAt: new Date(qrResult.payload.expiresAt)
+        },
+        geofence: {
+          verified: true,
+          accuracy: geofenceResult.studentAccuracy,
+          distanceMeters: geofenceResult.distanceMeters,
+          riskScore: geofenceResult.locationRiskScore
+        },
+        face: {
+          verified: session.mode === 'FACE + QR',
+          score: faceResult.score,
+          modelVersion: faceResult.modelVersion
+        },
+        liveness: {
+          verified: session.mode === 'FACE + QR',
+          challenge: livenessResult.challenge
+        }
+      },
+      device: {
+        userAgent: req.headers['user-agent'] || '',
+        ipHash: hashIp(req.ip || req.connection.remoteAddress || '')
+      }
     });
 
     const savedAttendance = await attendance.save();
@@ -156,14 +317,26 @@ export const markAttendance = async (req, res) => {
     const io = req.app.get('socketio');
     if (io) {
       io.to(sessionId.toString()).emit('studentCheckedIn', populatedAttendance);
+      io.to(sessionId.toString()).emit('attendance:marked', populatedAttendance);
     }
 
     res.status(201).json({
+      success: true,
       message: 'Attendance Marked Successfully',
       subject: session.subject.subjectName,
       date: now.toLocaleDateString('en-US', { day: 'numeric', month: 'long', year: 'numeric' }),
       time: timeFormatted,
-      status: 'PRESENT'
+      status: 'PRESENT',
+      verification: {
+        qrVerified: true,
+        geofenceVerified: true,
+        faceVerified: session.mode === 'FACE + QR',
+        livenessVerified: session.mode === 'FACE + QR',
+        enrollmentVerified: true,
+        duplicate: false,
+        attendanceMarked: true,
+        distanceMeters: geofenceResult.distanceMeters
+      }
     });
   } catch (error) {
     console.error('markAttendance Error:', error);
@@ -173,7 +346,7 @@ export const markAttendance = async (req, res) => {
 
 // Mark manual attendance (Teacher registers multiple students at once)
 export const markManual = async (req, res) => {
-  const { subjectId, class: className, section, date, studentsList } = req.body;
+  const { subjectId, class: className, section, date, studentsList, reason } = req.body;
 
   if (!subjectId || !className || !section || !date || !studentsList || !Array.isArray(studentsList)) {
     return res.status(400).json({ message: 'Missing fields for manual attendance' });
@@ -204,7 +377,11 @@ export const markManual = async (req, res) => {
         time: timeFormatted,
         markedBy: req.user._id,
         method: 'MANUAL',
-        date: new Date(date)
+        date: new Date(date),
+        manualOverride: true,
+        overrideBy: req.user._id,
+        overrideReason: reason || 'Teacher manual override',
+        overrideAt: new Date()
       };
 
       const record = await Attendance.findOneAndUpdate(filter, update, {
@@ -287,6 +464,10 @@ export const closeSession = async (req, res) => {
 
     session.status = 'closed';
     await session.save();
+    const io = req.app.get('socketio');
+    if (io) {
+      io.to(session._id.toString()).emit('session:closed', session);
+    }
 
     res.json({ message: 'Session closed successfully', session });
   } catch (error) {

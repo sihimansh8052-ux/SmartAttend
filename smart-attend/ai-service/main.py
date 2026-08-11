@@ -24,6 +24,25 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 MODEL_DIR = os.path.join(BASE_DIR, "models")
 MODEL_PATH = os.path.join(MODEL_DIR, "face_model.pkl")
+CASCADE_PATH = os.path.join(BASE_DIR, "haarcascade_frontalface_default.xml")
+FACE_SIZE = (100, 100)
+
+face_cascade = None
+if hasattr(cv2, "CascadeClassifier"):
+    for cascade_path in [
+        CASCADE_PATH,
+        os.path.join(getattr(cv2, "data", object()).haarcascades, "haarcascade_frontalface_default.xml")
+        if hasattr(cv2, "data") else None
+    ]:
+        if not cascade_path:
+            continue
+        try:
+            candidate = cv2.CascadeClassifier(cascade_path)
+            if not candidate.empty():
+                face_cascade = candidate
+                break
+        except Exception as e:
+            print(f"Failed to load cascade {cascade_path}: {e}")
 
 # Request Models
 class RegisterPayload(BaseModel):
@@ -50,25 +69,41 @@ def extract_face(img):
     if img is None:
         return None
     try:
-        # Get dimensions
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if len(img.shape) == 3 else img
         h, w = img.shape[:2]
-        
-        # Crop the center 60% of the frame (standard face alignment region)
-        crop_h = int(h * 0.6)
-        crop_w = int(w * 0.6)
-        
-        start_y = (h - crop_h) // 2
-        start_x = (w - crop_w) // 2
-        
-        cropped = img[start_y:start_y+crop_h, start_x:start_x+crop_w]
-        
-        # Convert to grayscale and equalize histogram for robust lighting
-        gray = cv2.cvtColor(cropped, cv2.COLOR_BGR2GRAY)
-        gray = cv2.equalizeHist(gray)
-        
-        # Resize to standardized dimensions
-        face_resized = cv2.resize(gray, (100, 100))
-        return face_resized
+
+        # Stored training crops are already normalized; do not crop them again.
+        if h <= 160 and w <= 160:
+            return cv2.equalizeHist(cv2.resize(gray, FACE_SIZE))
+
+        equalized = cv2.equalizeHist(gray)
+        faces = []
+        if face_cascade is not None and not face_cascade.empty():
+            faces = face_cascade.detectMultiScale(
+                equalized,
+                scaleFactor=1.1,
+                minNeighbors=4,
+                minSize=(60, 60)
+            )
+
+        if len(faces) > 0:
+            x, y, fw, fh = max(faces, key=lambda rect: rect[2] * rect[3])
+            pad_x = int(fw * 0.20)
+            pad_y = int(fh * 0.25)
+            x1 = max(0, x - pad_x)
+            y1 = max(0, y - pad_y)
+            x2 = min(w, x + fw + pad_x)
+            y2 = min(h, y + fh + pad_y)
+            cropped = equalized[y1:y2, x1:x2]
+        else:
+            # Camera demos are often centered; keep this fallback permissive.
+            crop_h = int(h * 0.80)
+            crop_w = int(w * 0.70)
+            start_y = max(0, (h - crop_h) // 2)
+            start_x = max(0, (w - crop_w) // 2)
+            cropped = equalized[start_y:start_y + crop_h, start_x:start_x + crop_w]
+
+        return cv2.resize(cropped, FACE_SIZE)
     except Exception as e:
         print("Face extraction error:", e)
         return None
@@ -78,7 +113,7 @@ def health_check():
     model_loaded = os.path.exists(MODEL_PATH)
     return {
         "status": "online",
-        "cascade_loaded": True,
+        "cascade_loaded": face_cascade is not None and not face_cascade.empty(),
         "model_trained": model_loaded
     }
 
@@ -188,20 +223,20 @@ def recognize_face(payload: RecognizePayload):
     X_train = model_data["X"]
     y_train = model_data["y"]
 
-    face_flat = face.flatten()
+    face_flat = face.flatten().astype(np.float32)
     
     # Vectorized Euclidean Distance calculation
-    distances = np.linalg.norm(X_train - face_flat, axis=1)
+    X_train = X_train.astype(np.float32)
+    distances = np.sqrt(np.mean((X_train - face_flat) ** 2, axis=1))
     min_idx = np.argmin(distances)
-    min_distance = distances[min_idx]
+    min_distance = float(distances[min_idx])
     matched_student_id = y_train[min_idx]
 
-    # Convert distance to confidence score. L2 maximum distance on 100x100 grayscale image is 25500.
-    # Empirically, matching faces generally fall below 3500-4000 L2 distance.
-    confidence = float(max(0.0, 100.0 - (min_distance / 45.0)))
+    # Convert RMS pixel difference to a practical demo confidence.
+    confidence = float(max(0.0, min(100.0, 100.0 - (min_distance * 1.35))))
 
     # Recognition threshold
-    THRESHOLD = 60.0
+    THRESHOLD = 35.0
     if confidence < THRESHOLD:
         return {
             "success": True,

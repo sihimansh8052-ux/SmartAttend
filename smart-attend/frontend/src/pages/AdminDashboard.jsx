@@ -34,6 +34,8 @@ const AdminDashboard = () => {
   const [charts, setCharts] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [alertSending, setAlertSending] = useState(false);
+  const [alertMessage, setAlertMessage] = useState('');
 
   const fetchData = async () => {
     setLoading(true);
@@ -56,6 +58,20 @@ const AdminDashboard = () => {
   useEffect(() => {
     fetchData();
   }, []);
+
+  const sendLowAttendanceAlerts = async () => {
+    setAlertSending(true);
+    setAlertMessage('');
+    try {
+      const response = await axios.post('/analytics/low-attendance/alerts');
+      setAlertMessage(response.data.message || 'Low attendance alerts sent.');
+    } catch (err) {
+      console.error('Failed to send low attendance alerts:', err);
+      setAlertMessage(err.response?.data?.message || 'Failed to send low attendance alerts.');
+    } finally {
+      setAlertSending(false);
+    }
+  };
 
   if (loading) {
     return (
@@ -265,11 +281,23 @@ const AdminDashboard = () => {
 
       {/* Critical Students Alert List */}
       <div className="glow-card rounded-2xl p-6">
-        <div className="flex items-center justify-between mb-6">
-          <h3 className="text-sm font-bold uppercase tracking-wider text-slate-400">Low Attendance Students (&lt; 75%)</h3>
-          <span className="rounded-full bg-amber-500/10 px-3 py-1 text-xs font-semibold text-amber-500 border border-amber-500/20">
-            Action Required
-          </span>
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between mb-6">
+          <div>
+            <h3 className="text-sm font-bold uppercase tracking-wider text-slate-400">Low Attendance Students (&lt; 75%)</h3>
+            {alertMessage && <p className="mt-1 text-xs text-sky-300">{alertMessage}</p>}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={sendLowAttendanceAlerts}
+              disabled={alertSending || lowAttendance.length === 0}
+              className="rounded-xl bg-amber-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+            >
+              {alertSending ? 'Sending...' : 'Send Student + Parent Alerts'}
+            </button>
+            <span className="rounded-full bg-amber-500/10 px-3 py-1 text-xs font-semibold text-amber-500 border border-amber-500/20">
+              Action Required
+            </span>
+          </div>
         </div>
 
         {lowAttendance.length === 0 ? (

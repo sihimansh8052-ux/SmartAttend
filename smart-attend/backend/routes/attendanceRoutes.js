@@ -7,6 +7,7 @@ import {
   getActiveSessions,
   getSessionAttendance,
   getSessionById,
+  getSessionQrToken,
   closeSession,
   getStudentSummary,
   getStudentCalendar
@@ -20,6 +21,7 @@ router.post('/mark', protect, authorize('student'), markAttendance);
 router.post('/manual', protect, authorize('teacher', 'admin'), markManual);
 router.post('/face', protect, authorize('teacher', 'admin'), markFaceAttendance);
 router.get('/active', protect, getActiveSessions);
+router.get('/session/:id/qr-token', protect, authorize('teacher', 'admin'), getSessionQrToken);
 router.get('/session/:id', protect, getSessionById);
 router.put('/session/:id/close', protect, authorize('teacher', 'admin'), closeSession);
 router.get('/session/:sessionId/attendance', protect, getSessionAttendance);

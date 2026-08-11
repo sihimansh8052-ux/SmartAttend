@@ -3,6 +3,7 @@ import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import { io } from 'socket.io-client';
 import { Html5QrcodeScanner } from 'html5-qrcode';
+import { getCurrentLocation } from '../utils/getCurrentLocation';
 import {
   Play,
   StopCircle,
@@ -35,11 +36,16 @@ const TeacherDashboard = () => {
     class: '',
     section: '',
     duration: '5',
-    mode: 'QR'
+    mode: 'QR',
+    allowedRadiusMeters: '50',
+    qrRotationSeconds: '30'
   });
   const [activeSession, setActiveSession] = useState(null);
   const [presentStudents, setPresentStudents] = useState([]);
   const [timeLeft, setTimeLeft] = useState(0); // in seconds
+  const [currentQrToken, setCurrentQrToken] = useState('');
+  const [qrRefreshLeft, setQrRefreshLeft] = useState(0);
+  const [teacherLocationStatus, setTeacherLocationStatus] = useState('');
   
   // Manual attendance state
   const [manualForm, setManualForm] = useState({
@@ -235,6 +241,12 @@ const TeacherDashboard = () => {
           return [newAttendance, ...prev];
         });
       });
+      socketRef.current.on('attendance:marked', (newAttendance) => {
+        setPresentStudents((prev) => {
+          if (prev.some((a) => a._id === newAttendance._id)) return prev;
+          return [newAttendance, ...prev];
+        });
+      });
 
       // Expiry countdown timer math
       const expiry = new Date(activeSession.expiryTime).getTime();
@@ -265,6 +277,45 @@ const TeacherDashboard = () => {
     };
   }, [activeSession]);
 
+  useEffect(() => {
+    if (!activeSession) {
+      setCurrentQrToken('');
+      setQrRefreshLeft(0);
+      return;
+    }
+
+    let cancelled = false;
+    let interval = null;
+
+    const refreshQr = async () => {
+      try {
+        const response = await axios.get(`/attendance/session/${activeSession._id}/qr-token`);
+        if (cancelled) return;
+        setCurrentQrToken(response.data.qrToken);
+        const expiresAt = new Date(response.data.expiresAt).getTime();
+        setQrRefreshLeft(Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000)));
+      } catch (err) {
+        console.error('QR rotation failed:', err);
+      }
+    };
+
+    refreshQr();
+    interval = setInterval(() => {
+      setQrRefreshLeft((left) => {
+        if (left <= 1) {
+          refreshQr();
+          return 0;
+        }
+        return left - 1;
+      });
+    }, 1000);
+
+    return () => {
+      cancelled = true;
+      if (interval) clearInterval(interval);
+    };
+  }, [activeSession]);
+
   // Handle Starting QR Session
   const handleStartQR = async (e) => {
     e.preventDefault();
@@ -276,8 +327,17 @@ const TeacherDashboard = () => {
     setActionLoading(true);
     setError('');
     try {
-      const response = await axios.post('/attendance/session', sessionForm);
+      setTeacherLocationStatus('Requesting precise classroom location...');
+      const location = await getCurrentLocation();
+      setTeacherLocationStatus(`Location captured with ${Math.round(location.accuracy)}m accuracy.`);
+      const response = await axios.post('/attendance/session', {
+        ...sessionForm,
+        teacherLatitude: location.latitude,
+        teacherLongitude: location.longitude,
+        teacherAccuracy: location.accuracy
+      });
       setActiveSession(response.data);
+      setCurrentQrToken(response.data.qrToken);
       setPresentStudents([]);
       // Expiry calculation
       const exp = new Date(response.data.expiryTime).getTime();
@@ -285,7 +345,7 @@ const TeacherDashboard = () => {
       setTimeLeft(Math.max(0, Math.round((exp - now) / 1000)));
     } catch (err) {
       console.error(err);
-      setError('Failed to start session. Check parameters.');
+      setError(err.message || err.response?.data?.message || 'Failed to start session. Check parameters.');
     } finally {
       setActionLoading(false);
     }
@@ -527,6 +587,43 @@ const TeacherDashboard = () => {
                 </select>
               </div>
 
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2">
+                    Radius: {sessionForm.allowedRadiusMeters}m
+                  </label>
+                  <input
+                    type="range"
+                    min="10"
+                    max="200"
+                    step="10"
+                    value={sessionForm.allowedRadiusMeters}
+                    onChange={(e) => setSessionForm({ ...sessionForm, allowedRadiusMeters: e.target.value })}
+                    className="w-full accent-brand-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2">
+                    QR TTL
+                  </label>
+                  <select
+                    value={sessionForm.qrRotationSeconds}
+                    onChange={(e) => setSessionForm({ ...sessionForm, qrRotationSeconds: e.target.value })}
+                    className="block w-full rounded-xl border border-slate-800 bg-slate-950 py-2.5 px-3 text-white sm:text-sm focus:border-brand-500 focus:outline-none"
+                  >
+                    <option value="15">15 sec</option>
+                    <option value="20">20 sec</option>
+                    <option value="30">30 sec</option>
+                  </select>
+                </div>
+              </div>
+
+              {teacherLocationStatus && (
+                <p className="rounded-xl border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs text-sky-300">
+                  {teacherLocationStatus}
+                </p>
+              )}
+
               <button
                 type="submit"
                 disabled={actionLoading || activeSession}
@@ -551,7 +648,7 @@ const TeacherDashboard = () => {
                 <div className="flex flex-col items-center justify-center text-center space-y-4">
                   <div className="p-4 bg-white rounded-2xl border border-slate-200 shadow-xl inline-block">
                     <img
-                      src={`https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(activeSession.qrToken)}`}
+                      src={`https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(currentQrToken || activeSession.qrToken)}`}
                       alt="Session QR Code"
                       className="h-48 w-48"
                     />
@@ -559,9 +656,16 @@ const TeacherDashboard = () => {
                   
                   {/* Countdown Timer */}
                   <div className="space-y-1">
-                    <p className="text-xs text-slate-500 uppercase tracking-widest">Expiration Countdown</p>
+                    <p className="text-xs text-slate-500 uppercase tracking-widest">Session Countdown</p>
                     <p className={`text-4xl font-extrabold font-mono tracking-wider ${timeLeft < 30 ? 'text-rose-500 animate-pulse' : 'text-emerald-400'}`}>
                       {timeLeft > 0 ? formatTimer(timeLeft) : 'EXPIRED'}
+                    </p>
+                    <p className="text-xs font-mono text-sky-300">
+                      QR refreshes in {qrRefreshLeft}s
+                    </p>
+                    <p className="text-[10px] text-slate-500">
+                      Radius {activeSession.allowedRadiusMeters || 50}m
+                      {activeSession.location?.accuracy ? ` | GPS +/-${Math.round(activeSession.location.accuracy)}m` : ''}
                     </p>
                   </div>
 
@@ -606,7 +710,7 @@ const TeacherDashboard = () => {
                     <textarea
                       readOnly
                       onClick={(e) => e.target.select()}
-                      value={activeSession.qrToken}
+                      value={currentQrToken || activeSession.qrToken}
                       className="w-full bg-slate-900 border border-slate-800 text-white rounded p-1 h-12 text-[10px] select-all cursor-pointer font-mono outline-none resize-none"
                     />
                   </div>

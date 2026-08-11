@@ -16,6 +16,7 @@ import attendanceRoutes from './routes/attendanceRoutes.js';
 import analyticsRoutes from './routes/analyticsRoutes.js';
 import reportRoutes from './routes/reportRoutes.js';
 import faceRoutes from './routes/faceRoutes.js';
+import notificationRoutes from './routes/notificationRoutes.js';
 
 dotenv.config();
 
@@ -105,6 +106,7 @@ app.use('/api/attendance', attendanceRoutes);
 app.use('/api/analytics', analyticsRoutes);
 app.use('/api/reports', reportRoutes);
 app.use('/api/face', faceRoutes);
+app.use('/api/notifications', notificationRoutes);
 
 // Root route for check-ups
 app.get('/', (req, res) => {

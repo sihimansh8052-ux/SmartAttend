@@ -1,7 +1,8 @@
 import React, { useEffect, useState, useRef } from 'react';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
-import { Html5QrcodeScanner, Html5Qrcode } from 'html5-qrcode';
+import QRScanner from '../components/attendance/QRScanner';
+import { getCurrentLocation } from '../utils/getCurrentLocation';
 import {
   Scan,
   Calendar as CalendarIcon,
@@ -41,8 +42,6 @@ const StudentDashboard = () => {
   // Calendar Navigation States
   const [currentDate, setCurrentDate] = useState(new Date());
 
-  const scannerRef = useRef(null);
-
   const fetchStudentData = async () => {
     if (!user?.referenceId?._id) return;
     setLoading(true);
@@ -67,54 +66,25 @@ const StudentDashboard = () => {
     fetchStudentData();
   }, [user]);
 
-  // Handle QR Camera scanning lifecycle
-  useEffect(() => {
-    let html5QrcodeScanner = null;
-    
-    if (scannerOpen && !scanResult) {
-      // Small timeout to let the container render
-      setTimeout(() => {
-        const qrContainer = document.getElementById('qr-reader');
-        if (qrContainer) {
-          html5QrcodeScanner = new Html5QrcodeScanner(
-            'qr-reader',
-            { fps: 10, qrbox: { width: 250, height: 250 } },
-            false
-          );
-          
-          html5QrcodeScanner.render(
-            async (decodedText) => {
-              // On Success
-              html5QrcodeScanner.clear();
-              submitQRToken(decodedText);
-            },
-            (err) => {
-              // scan error (ignore, logs too frequently as camera moves)
-            }
-          );
-        }
-      }, 300);
-    }
-
-    return () => {
-      if (html5QrcodeScanner) {
-        try {
-          html5QrcodeScanner.clear().catch(err => console.log('Scanner cleanup warning:', err));
-        } catch (e) {
-          console.log(e);
-        }
-      }
-    };
-  }, [scannerOpen, scanResult]);
-
   // Mark Attendance on Backend
   const submitQRToken = async (tokenString, faceImage = null) => {
     setScannerLoading(true);
     setScanError('');
     try {
-      const payload = { qrToken: tokenString };
+      const location = await getCurrentLocation();
+      const payload = {
+        qrToken: tokenString,
+        latitude: location.latitude,
+        longitude: location.longitude,
+        locationAccuracy: location.accuracy,
+        locationTimestamp: location.timestamp
+      };
       if (faceImage) {
         payload.image = faceImage;
+        payload.livenessPayload = {
+          challenge: 'blink',
+          completedAt: new Date().toISOString()
+        };
       }
       
       const response = await axios.post('/attendance/mark', payload);
@@ -125,9 +95,10 @@ const StudentDashboard = () => {
       fetchStudentData();
     } catch (err) {
       console.error('Attendance submit error:', err);
+      const code = err.response?.data?.code;
       const errMsg = err.response?.data?.message || 'Verification failed. QR is invalid or expired.';
       
-      if (errMsg.includes('face verification') || errMsg.includes('Secure mode')) {
+      if (code === 'FACE_IMAGE_REQUIRED' || code === 'LIVENESS_REQUIRED' || errMsg.includes('face verification')) {
         setScannedToken(tokenString);
         setRequiresFaceCheck(true);
         startSecureLivenessCheck();
@@ -560,7 +531,9 @@ const StudentDashboard = () => {
                       <div className="h-8 w-8 animate-spin rounded-full border-2 border-brand-500 border-t-transparent"></div>
                     </div>
                   )}
-                  <div id="qr-reader" className="w-full"></div>
+                  <div className="w-full">
+                    <QRScanner onDetected={submitQRToken} disabled={scannerLoading} />
+                  </div>
                 </div>
 
                 {/* Manual Token input fallback */}

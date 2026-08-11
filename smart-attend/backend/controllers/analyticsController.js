@@ -3,6 +3,7 @@ import Teacher from '../models/Teacher.js';
 import Subject from '../models/Subject.js';
 import AttendanceSession from '../models/AttendanceSession.js';
 import Attendance from '../models/Attendance.js';
+import { sendLowAttendanceAlerts } from '../services/lowAttendanceAlertService.js';
 
 // Helper to calculate a single student's overall attendance %
 const calculateStudentPercentage = async (student) => {
@@ -205,5 +206,19 @@ export const getChartAnalytics = async (req, res) => {
   } catch (error) {
     console.error('getChartAnalytics Error:', error);
     res.status(500).json({ message: 'Server error generating chart analytics', error: error.message });
+  }
+};
+
+export const triggerLowAttendanceAlerts = async (req, res) => {
+  try {
+    const result = await sendLowAttendanceAlerts({ triggeredBy: req.user._id });
+    res.json({
+      success: true,
+      message: `Low attendance alerts prepared for ${result.totalAlerts} student(s).`,
+      ...result
+    });
+  } catch (error) {
+    console.error('triggerLowAttendanceAlerts Error:', error);
+    res.status(500).json({ message: 'Server error sending low attendance alerts', error: error.message });
   }
 };

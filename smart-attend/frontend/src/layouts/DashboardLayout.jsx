@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link, useNavigate, useLocation, Outlet } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
+import axios from 'axios';
 import {
   LayoutDashboard,
   Users,
@@ -19,8 +20,29 @@ import {
 const DashboardLayout = () => {
   const { user, logout } = useAuth();
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [notifications, setNotifications] = useState([]);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
+
+  useEffect(() => {
+    if (!user) return undefined;
+    let active = true;
+    const loadNotifications = async () => {
+      try {
+        const response = await axios.get('/notifications/my');
+        if (active) setNotifications(response.data);
+      } catch (err) {
+        console.error('Failed to load notifications:', err);
+      }
+    };
+    loadNotifications();
+    const interval = setInterval(loadNotifications, 30000);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, [user]);
 
   if (!user) return null;
 
@@ -162,10 +184,49 @@ const DashboardLayout = () => {
 
           {/* Quick actions (Notification, Profile) */}
           <div className="flex items-center gap-4">
-            <button className="relative p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors">
-              <Bell className="h-5 w-5" />
-              <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-brand-500 animate-ping"></span>
-            </button>
+            <div className="relative">
+              <button
+                onClick={() => setNotificationsOpen((open) => !open)}
+                className="relative p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+              >
+                <Bell className="h-5 w-5" />
+                {notifications.some((item) => !item.read) && (
+                  <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-brand-500 animate-ping"></span>
+                )}
+              </button>
+              {notificationsOpen && (
+                <div className="absolute right-0 top-11 z-50 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-800 bg-slate-900 p-3 shadow-2xl">
+                  <p className="mb-2 text-xs font-bold uppercase tracking-wider text-slate-500">Alerts</p>
+                  {notifications.length === 0 ? (
+                    <p className="py-4 text-center text-xs text-slate-500">No alerts yet.</p>
+                  ) : (
+                    <div className="max-h-80 space-y-2 overflow-y-auto">
+                      {notifications.slice(0, 8).map((item) => (
+                        <div
+                          key={item._id}
+                          className={`rounded-lg border p-3 text-xs ${
+                            item.type === 'danger'
+                              ? 'border-rose-500/20 bg-rose-500/10 text-rose-200'
+                              : item.type === 'warning'
+                              ? 'border-amber-500/20 bg-amber-500/10 text-amber-100'
+                              : 'border-slate-800 bg-slate-950 text-slate-300'
+                          }`}
+                        >
+                          <p className="font-bold text-white">{item.title}</p>
+                          <p className="mt-1 leading-relaxed">{item.message}</p>
+                          {item.audience === 'parent' && (
+                            <p className="mt-2 font-mono text-[10px] text-slate-400">
+                              Parent alert: {item.deliveryStatus}
+                              {item.parentContact?.phone ? ` (${item.parentContact.phone})` : ''}
+                            </p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
             <div className="h-8 w-px bg-slate-800"></div>
             <div className="flex items-center gap-2">
               <div className="text-right hidden md:block">
