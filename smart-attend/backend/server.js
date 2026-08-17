@@ -41,34 +41,6 @@ app.use(cors(corsOptions));
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
-// File-based debugging middleware for login requests
-import fs from 'fs';
-import path from 'path';
-
-app.use(async (req, res, next) => {
-  if (req.path === '/api/auth/login') {
-    const logPath = 'c:/Users/Administrator/Desktop/ASA/smart-attend/backend/debug.log';
-    const timestamp = new Date().toISOString();
-    let logMsg = `[${timestamp}] Login Request: ${JSON.stringify(req.body)}\n`;
-    
-    try {
-      const user = await User.findOne({ email: req.body.email?.toLowerCase() });
-      if (!user) {
-        logMsg += `  Result: User not found in database for email: ${req.body.email}\n`;
-      } else {
-        logMsg += `  Result: User found in DB. Role: ${user.role}, Hash: ${user.password}\n`;
-        const isMatch = await user.comparePassword(req.body.password || '');
-        logMsg += `  Password Compare Result: ${isMatch ? 'MATCH' : 'MISMATCH'}\n`;
-      }
-    } catch (err) {
-      logMsg += `  Error during debug query: ${err.message}\n`;
-    }
-    
-    fs.appendFileSync(logPath, logMsg);
-  }
-  next();
-});
-
 // Socket.IO Setup
 const io = new Server(server, {
   cors: corsOptions
@@ -111,6 +83,15 @@ app.use('/api/notifications', notificationRoutes);
 // Root route for check-ups
 app.get('/', (req, res) => {
   res.json({ message: 'SmartAttend API is running successfully.' });
+});
+
+app.get('/api/health', (req, res) => {
+  res.json({
+    status: 'ok',
+    service: 'smart-attend-backend',
+    database: process.env.DB_CLIENT || 'mongodb',
+    timestamp: new Date().toISOString()
+  });
 });
 
 // Centralized error handling middleware
